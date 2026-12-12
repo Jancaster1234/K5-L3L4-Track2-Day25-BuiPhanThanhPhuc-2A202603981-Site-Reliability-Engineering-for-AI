@@ -6,9 +6,9 @@ Số liệu lấy từ các tệp trong `results/`; các kết quả trước kh
 
 ## Phần A: SLI, SLO và baseline
 
-**A1.** TTFT là thời gian từ lúc gateway nhận yêu cầu đến token đầu tiên; TPOT là thời gian trung bình giữa các token tiếp theo. Ví dụ ở `baseline.requests.jsonl`, request `000001-608099f6` có `ttft_ms=156.0`, `tpot_ms=9.06`, `total_ms=437.0`. Mình tách hai chỉ số vì TTFT phản ánh lúc người dùng bắt đầu thấy câu trả lời, còn TPOT phản ánh tốc độ stream sau đó. Gộp chúng thành một latency sẽ che mất trải nghiệm chờ token đầu tiên.
+**A1.** TTFT là thời gian từ lúc gateway nhận yêu cầu đến token đầu tiên; TPOT là thời gian trung bình giữa các token tiếp theo. Ví dụ ở `baseline.requests.jsonl`, request `000006-03ed3511` có `ttft_ms=156.0`, `tpot_ms=9.06`, `total_ms=437.0`. Mình tách hai chỉ số vì TTFT phản ánh lúc người dùng bắt đầu thấy câu trả lời, còn TPOT phản ánh tốc độ stream sau đó. Gộp chúng thành một latency sẽ che mất trải nghiệm chờ token đầu tiên.
 
-**A2.** Mình tính p95 bằng cách sắp xếp các `ttft_ms` thành công và lấy phần tử ở chỉ số `int(0.95 * n)`, giống cách lab tính percentile. Kết quả là **219 ms**, trùng `results/baseline.json` (p95 219 ms).
+**A2.** Mình tính p95 bằng cách sắp xếp các `ttft_ms` thành công và lấy phần tử ở chỉ số `int(0.95 * n)`, giống cách lab tính percentile. Kết quả là **203 ms**, trùng `results/baseline.json` (p95 203 ms).
 
 ```python
 import json
@@ -16,37 +16,39 @@ from pathlib import Path
 
 rows = [json.loads(line) for line in Path("results/baseline.requests.jsonl").read_text().splitlines()]
 ttft = sorted(r["ttft_ms"] for r in rows if r["status"] == 200)
-print(ttft[int(0.95 * len(ttft))])  # 219.0
+print(ttft[int(0.95 * len(ttft))])  # 203.0
 ```
 
 **A3.** Trong 30 ngày có `30 * 24 * 60 = 43.200` phút. Ngân sách lỗi 1% tương đương `43.200 * 0,01 = 432` phút, tức 7,2 giờ. Ở 300 yêu cầu/phút có `43.200 * 300 = 12.960.000` yêu cầu, nên budget là `12.960.000 * 0,01 = 129.600` yêu cầu lỗi.
 
 ## Phần B: Resilience dưới chaos
 
-**B1.** Bảng dưới ghi success rate / p95 TTFT (ms) / amplification. Sau là kết quả với các hook đã bật cùng nhau; các con số trước lấy từ `results/before/chaos.json`.
+**B1.** Bảng ghi success rate / p95 TTFT (ms) / amplification. Mình chạy bản retry và bản breaker từ các bản sao tạm của policy; policy nộp và kết quả cuối không bị thay đổi.
 
-| Chính sách                               |            `errors` |             `outage` |         `ratelimit` |
-| ---------------------------------------- | ------------------: | -------------------: | ------------------: |
-| Starter                                  | 0.7681 / 171 / 1.00 | 0.0000 / None / 1.00 | 0.8395 / 203 / 1.00 |
-| Retry, breaker, fallback và giới hạn tải | 1.0000 / 203 / 1.29 |  1.0000 / 140 / 1.29 | 0.8519 / 297 / 1.31 |
+| Chính sách | `errors` | `outage` | `ratelimit` |
+|---|---:|---:|---:|
+| Starter (`results/before/chaos.json`) | 0.7681 / 171 / 1.000 | 0.0000 / None / 1.000 | 0.8395 / 203 / 1.000 |
+| Retry/backoff (`results/b1-retry/chaos.json`) | 0.9420 / 234 / 1.232 | 0.0000 / None / 2.000 | 0.8519 / 297 / 1.235 |
+| Retry + breaker (`results/b1-breaker/chaos.json`) | 0.9130 / 188 / 1.188 | 0.0000 / None / 0.290 | 0.8519 / 281 / 1.123 |
+| Retry + breaker + fallback (`results/chaos.json`) | 1.0000 / 203 / 1.290 | 1.0000 / 140 / 1.290 | 0.8519 / 297 / 1.309 |
 
-Retry và fallback cứu được các lỗi 503 và lúc model chính ngừng hoạt động, nhưng làm số lần gọi provider tăng. Ở `ratelimit`, p95 vẫn dưới 800 ms nhưng tăng đáng kể vì có thời gian chờ; các request bị giới hạn tenant/provider vẫn có thể thất bại.
+Retry một mình không cứu được outage: success vẫn 0 và amplification lên 2.0 do mỗi request thử lại model đang sập. Thêm breaker hạ amplification ở outage xuống 0.290 vì các request tiếp theo bị chặn sớm; nó giảm tải nhưng vẫn cần fallback để phục vụ request. Bản cuối có fallback đưa success outage lên 1.0, với amplification 1.290. Các phép đo retry/breaker vẫn dùng token bucket và shedding ở cấu hình cuối, nên `errors` và nhất là `ratelimit` cũng chịu ảnh hưởng của hai hook đó.
 
 **B2.** Mình retry 429, 503 và 504 vì đó là lỗi giới hạn tạm thời, lỗi provider và timeout có thể phục hồi. Không retry 400/401/403: request sai hoặc không được phép sẽ tiếp tục sai ở lần gọi sau, còn retry chỉ tăng tải và làm chậm phản hồi.
 
-**B3.** Trong `ratelimit`, starter có good rate 0.8395 và p95 203 ms. Sau chính sách, good rate là 0.8519 và p95 297 ms. Mình dùng full jitter, tôn trọng `retry-after` nhưng giới hạn mỗi lần chờ ở 150 ms; giới hạn ngắn này để dành TTFT cho lần thử tiếp theo hoặc fallback. Good rate nhích lên và p95 vẫn dưới SLO. Header dài hơn 150 ms bị cắt, nên có một số yêu cầu vẫn thất bại thay vì chờ quá lâu.
+**B3.** Provider gửi `retry-after` ít nhất 1 giây. Mình chủ ý không chờ đủ thời gian đó: thêm 1 giây vào TTFT vốn khoảng 150–300 ms sẽ vượt ngân sách 800 ms. Code giới hạn mỗi lần chờ ở 150 ms, nên lần retry sớm vẫn có thể nhận 429. Trong `chaos-ratelimit.requests.jsonl`, có 69 thành công, 5 `provider_429`, 6 `breaker_open` (4 kết thúc với 429, 2 với 503) và 1 `shed`; các lỗi dồn lại làm breaker mở. Good rate chỉ tăng nhẹ từ 0.8395 lên 0.8519, còn p95 tăng từ 203 lên 297 ms. Chờ đủ `retry-after` có thể cứu thêm request thành công, nhưng TTFT các request đó sẽ vượt SLO nên cũng không được tính là good.
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
-**C1.** Năng lực đo được của provider khoảng 15 yêu cầu/giây. Mình đặt bucket ở 10 yêu cầu/giây với burst 20: trong fairness, noisy bị giới hạn từ 30 xuống khoảng 10 req/s, còn shop gửi 5 req/s, nên tổng tải duy trì quanh năng lực trong tình huống hai tenant đang phát sinh tải. Burst 20 cho phép đợt tăng ngắn; `max_inflight=10` gồm 6 decode slot và tối đa 4 yêu cầu chờ, đồng thời tránh từ chối nhầm một phần baseline. Nếu cả ba tenant chạy liên tục cùng rate, tổng hạn mức có thể vượt capacity nên cần theo dõi và tinh chỉnh theo phân phối tải thật.
+**C1.** `fairness` in ra capacity provider khoảng 15 req/s; con số này khớp với ước lượng Little ở D2: `6 slot / 0.4119 s ≈ 14.57 req/s`. Mình đặt bucket ở 10 yêu cầu/giây với burst 20: trong fairness, noisy bị giới hạn từ 30 xuống khoảng 10 req/s, còn shop gửi 5 req/s, nên tổng tải duy trì quanh năng lực trong tình huống hai tenant đang phát sinh tải. Burst 20 cho phép đợt tăng ngắn; `max_inflight=10` gồm 6 decode slot và tối đa 4 yêu cầu chờ, đồng thời tránh từ chối nhầm một phần baseline. Nếu cả ba tenant chạy liên tục cùng rate, tổng hạn mức có thể vượt capacity nên cần theo dõi và tinh chỉnh theo phân phối tải thật.
 
-**C2.** Trước thay đổi, `shop` có good rate 0.1111 và p95 TTFT 9.984 ms (giây). Sau thay đổi, `shop` đạt good rate 0.9444, p95 281 ms. Token bucket giới hạn tenant ồn ào riêng; gateway cũng từ chối sớm khi inflight chạm ngưỡng thay vì để yêu cầu xếp hàng quá lâu. Tải tenant `noisy` vẫn bị giới hạn nhiều, đây là đánh đổi để giữ dịch vụ cho tenant còn lại.
+**C2.** Trước sửa, `shop` có good rate 0.1111 và p95 9984 ms (xấp xỉ 10 giây); `noisy` có good rate 0.0492 và p95 9938 ms. `noisy` vẫn có 264 request thành công nhưng gần như tất cả trễ SLO; hàng đợi chung cũng kéo chậm `shop`. Sau sửa, `shop` đạt good rate 0.9444, p95 281 ms. `noisy` đạt good rate 0.3443, p95 359 ms, với 105 × 200, 186 × 429 `tenant_rate_limit` và 14 × 503 `shed`. Bucket giới hạn tốc độ riêng theo tenant, còn admission control từ chối sớm khi gateway bận. Nhiều request noisy bị từ chối nhanh, nhưng các request được nhận phản hồi đủ nhanh nên tỷ lệ good của noisy cũng tăng từ 0.0492 lên 0.3443.
 
 **C3.** Bucket trong bộ nhớ chỉ đồng bộ bên trong một tiến trình. Nhiều replica sẽ có nhiều bucket độc lập và tổng hạn mức có thể nhân lên theo số replica. Khi chạy thật, mình dùng Redis với Lua để đọc, refill và trừ token nguyên tử trên bucket dùng chung. Nếu giới hạn theo ngân sách LLM, bucket nên tính input token ước lượng/đã dùng thay vì chỉ đếm request.
 
 ## Phần D: Capacity, đầu gối, Little's law
 
-**D1.** Đầu gối trước là bậc 16 req/s (good rate giảm dưới 0.99); sau admission control, bậc đầu tiên dưới 0.99 là 12 req/s. Goodput theo `results/ramp.csv`:
+**D1.** Đầu gối trước là bậc 16 req/s (good rate giảm dưới 0.99); sau admission control, bậc đầu tiên dưới 0.99 là 12 req/s. Ở bậc 12, `results/ramp.csv` ghi 71 request nhưng `ok=69`. Mình suy ra hai request còn lại bị `should_shed`: ramp không bơm chaos nên provider không trả 429/503, và mỗi tenant nhận `12/3=4 req/s`, thấp hơn bucket rate 10 req/s. Vì ramp không lưu log từng request, đây là suy luận từ cấu hình và kết quả tổng hợp, không phải reason được ghi trực tiếp. Đầu gối lùi sớm là đánh đổi do chủ động shed một ít tải; tại 28 req/s, goodput tăng từ 3.00 lên 16.17 req/s thay vì sụp. Goodput theo `results/ramp.csv`:
 
 | Offered req/s | Goodput trước | Good rate trước | Goodput sau | Good rate sau |
 | ------------: | ------------: | --------------: | ----------: | ------------: |
@@ -60,18 +62,26 @@ Retry và fallback cứu được các lỗi 503 và lúc model chính ngừng h
 
 Ở 28 req/s, goodput sau là 100% mức tốt nhất đo được (16.17 req/s), vượt mục tiêu 80%. Tỷ lệ yêu cầu tốt giảm vì admission control từ chối phần tải vượt khả năng; goodput cho thấy số yêu cầu tốt mỗi giây vẫn được giữ.
 
-**D2.** `main-large` có 6 decode slot. Theo Little, `L = λ * W`. Dùng goodput cực đại sau sửa `λ = 16.17 req/s` và thời gian hoàn tất trung bình baseline từ log `W = 410.4 ms = 0.4104 s`, ta được `L ≈ 16.17 * 0.4104 = 6.64` yêu cầu đang xử lý, gần 6 slot. Trước sửa, goodput ở bậc 16 là 15.83 req/s, cho `L ≈ 6.50`; dùng W đo từ baseline nên đây là ước lượng, không phải phép đo concurrency chính xác ở tải cao.
+**D2.** `main-large` có 6 decode slot. Theo Little, `L = λ * W`. Dùng goodput cực đại sau sửa `λ = 16.17 req/s` và thời gian hoàn tất trung bình baseline từ log `W = 411.9 ms = 0.4119 s`, ta được `L ≈ 16.17 * 0.4119 = 6.66` request. L tính cả request đang chờ trong gateway (tối đa khoảng 4 do `max_inflight=10`) cộng với tối đa 6 request đang chiếm slot model. Chỉ xét 6 slot chính thì `λ_max ≈ 6 / 0.4119 = 14.57 req/s`: con số này nên so với đầu gối **trước sửa** là 16 req/s (`results/before/ramp_meta.json`), khi chưa chủ động shed tải. Đầu gối **sau sửa** là 12 req/s (`results/ramp_meta.json`), sớm hơn vì admission control từ chối request, không phải do provider mất capacity. Goodput 16.17 req/s hơi cao hơn 14.57; có thể do W lấy từ baseline, trong khi thời gian request ở tải cao khác đi.
 
-**D3.** Với giả định mỗi replica giữ được khoảng 16.17 good req/s và provider/DB phía sau mở rộng tuyến tính, cần `ceil(60 / 16.17) = 4` replica. Thực tế cần cộng headroom và kiểm tra giới hạn chung của provider; phép chia này chưa tính các nút thắt dùng chung.
+**D3.** Nút thắt chính là decode slot ở provider; gateway chủ yếu định tuyến và kiểm soát tải. **Provider `main-large`:** mỗi replica có 6 slot và đo được khoảng 16.17 good req/s; với headroom 30%, cần `ceil(60 / (16.17 * 0.70)) = 6` replica provider. **Gateway:** mình chọn 2 replica để dự phòng khi một bản sập, không phải để tăng capacity xử lý. Khi có nhiều gateway, token bucket cần dùng chung như Redis + Lua ở C3, nếu không hạn mức tenant sẽ nhân lên theo số gateway. Phép tính provider giả định capacity scale tuyến tính và không bị quota chung giới hạn.
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
-**E1.** Lab chỉ kích hoạt rule khi burn rate vượt ngưỡng ở cả cửa sổ dài và ngắn. Với budget 1% trong 30 ngày (`43.200` phút), ngưỡng fast 14.4× trong 60 phút tương ứng `14.4 * 60 / 43.200 = 2%` budget; moderate 6× trong 360 phút là 5%; slow 1.5× trong 4.320 phút là 15%. `results/alerts.json` cho thấy fast burn được page, slow burn được page, chronic được ticket, blip không page và không có noise page. Trong replay, `fast_burn` dùng 4.66% budget, `slow_burn` dùng 2.40%, `chronic` dùng 19.13%; sai khác với phép tính ngưỡng là do lưu lượng và số lỗi mô phỏng thực tế.
+**E1.** Lab chỉ kích hoạt rule khi burn rate vượt ngưỡng ở cả cửa sổ dài và ngắn. Với budget 1% trong 30 ngày (`43.200` phút), ngưỡng fast 14.4× trong 60 phút tương ứng `14.4 * 60 / 43.200 = 2%` budget; moderate 6× trong 360 phút là 5%; slow 1.5× trong 4.320 phút là 15%. Mình chọn 1.5× cho ticket để phát hiện lỗi kéo dài khi tiêu budget nhanh hơn mức SLO, nhưng không mở ticket vì dao động quanh 1×; chronic 2× vẫn vượt ngưỡng. `results/alerts.json` cho thấy fast burn được page, slow burn được page, chronic được ticket, blip không page và không có noise page. Fast burn bắt đầu ở phút 7.800, tức 10:00 (`(7800 // 60) % 24 = 10`), lúc tải ngày khoảng 300 req/phút; slow burn bắt đầu ở phút 17.400, tức 02:00, lúc tải đêm khoảng 80 req/phút. Vì slow burn gặp ít request hơn nên dù error ratio 8%, nó tiêu 2.40% budget; fast burn tiêu 4.66%. Chronic tiêu 19.13%.
 
-**E2. Runbook cho fast-burn page.** Ý nghĩa: lỗi đang tiêu budget nhanh, đồng thời vượt ngưỡng trên cửa sổ 60 phút và 5 phút. Trong 5 phút đầu, xác nhận alert và dashboard; xem success/good rate, TTFT p95, mã 429/503/504, số lần thử, fallback share và phân bố theo tenant/model; đối chiếu thời điểm triển khai và trạng thái provider. Giảm thiểu bằng cách hạn chế retry gây khuếch đại, bật/reroute sang fallback còn khỏe, load shed tenant tải thấp/không khẩn cấp và báo đội provider nếu 429/503 tăng. Escalate cho SRE lead và chủ dịch vụ nếu page còn mở hoặc ảnh hưởng tenant trọng yếu. Xác nhận hồi phục khi cả hai cửa sổ dưới ngưỡng, good rate và TTFT trở lại SLO, rồi theo dõi thêm trước khi đóng incident.
+**E2. Runbook cho fast-burn page.**
 
-**E3. Postmortem `fast_burn`.** Tóm tắt: replay mô phỏng lỗi 25% trong 60 phút, rule fast-burn page sau 34 phút; incident tiêu thụ 4.66% error budget theo `results/alerts.json`. Tác động là khả dụng giảm mạnh trong thời gian sự cố. Timeline: bắt đầu ở phút 7.800 của replay; đến phút 7.834, cả hai cửa sổ của rule fast-burn vượt ngưỡng và phát page; sau đó lỗi chấm dứt theo timeline mô phỏng. Nguyên nhân gốc ở cấp hệ thống là lỗi provider diện rộng vượt khả năng hấp thụ của gateway, không quy về một cá nhân. Điểm làm tốt: rule bắt được đợt lỗi lớn và replay không phát noise page. Điểm cần cải thiện: cảnh báo mất 34 phút để kích hoạt và runbook cần chỉ rõ cách phân biệt lỗi provider với lỗi theo tenant. Action items: rút ngắn thời gian xác nhận provider health; dashboard hóa burn, 429/503/504 và fallback theo model/tenant; diễn tập chuyển fallback và kiểm tra lại ngưỡng bằng replay.
+1. **Ý nghĩa:** burn vượt ngưỡng ở cả cửa sổ 60 phút và 5 phút; error budget đang cạn nhanh.
+2. **5 phút đầu:** xác nhận alert, xem good rate và TTFT p95; lọc log theo `reason` (`provider_503`, `provider_429`, `breaker_open`, `shed`, `tenant_rate_limit`); kiểm tra `fallback_share`, `mean_attempts` và phân bố theo tenant/model. So sánh với deploy gần đây và trạng thái provider.
+3. **Giảm thiểu:** nếu tăng `provider_503`/`breaker_open`, xác nhận fallback khỏe và đang nhận tải; nếu chủ yếu `tenant_rate_limit` ở một tenant, siết bucket tenant đó; nếu `shed` tăng trên nhiều tenant, giảm tải không khẩn cấp và yêu cầu scale capacity provider. Giữ retry ngắn để không khuếch đại lỗi.
+4. **Escalate:** on-call báo SRE lead và chủ dịch vụ trong 10 phút nếu page còn mở; báo đội provider khi có cụm 429/503 hoặc breaker mở ở nhiều model. Nêu rõ tenant bị ảnh hưởng, burn rate và biện pháp đã thử.
+5. **Xác nhận hồi phục:** cả hai cửa sổ xuống dưới ngưỡng, good rate đạt SLO và TTFT p95 dưới 800 ms liên tục ít nhất 15 phút; tiếp tục theo dõi trước khi đóng incident.
+
+**E3. Postmortem `fast_burn`.** Tóm tắt: replay có tỷ lệ lỗi 25% trong 60 phút và dùng 4.66% error budget (`results/alerts.json`). Tác động: khoảng một phần tư request lỗi trong sự cố. Timeline: sự cố bắt đầu phút 7.800 (10:00), page phát ở phút 7.834; sự cố kết thúc phút 7.860, còn 26 phút sau lúc page. Nguyên nhân gốc ở cấp hệ thống là provider lỗi diện rộng, vượt khả năng tự phục hồi của gateway; đây không phải lỗi của một cá nhân. Làm tốt: rule bắt được đợt lỗi lớn, replay không phát noise page. Chưa tốt: fast burn cần 34 phút mới page, còn `slow_burn` chỉ page sau 273/360 phút nên phần lớn sự cố đã trôi qua.
+
+Action items: (1) SRE on-call bổ sung dashboard burn và cảnh báo provider theo model/tenant trong 7 ngày; (2) gateway owner rà retry, breaker và fallback, diễn tập outage trong sprint kế tiếp; (3) SRE lead chạy lại replay các rule sau mỗi thay đổi alert, trước lần phát hành kế tiếp.
 
 ## Ghi chú dùng AI
 
-Mình triển khai hook, tính toán và biên tập bản nháp. Mình đã chạy lại các lệnh lab để lấy số liệu, đối chiếu `results/*.json` và kiểm tra báo cáo bằng `py -3 -m labkit`.
+Mình dùng Claude Code và Codex để giải thích cách lab hoạt động, hỗ trợ soạn hook và câu chữ báo cáo, chạy lệnh đo, rà soát code/báo cáo, đối chiếu số liệu, commit và push. Mình kiểm lại bằng script tính p95 từ request log, so sánh số với `results/*.json`, rồi chạy `py -3 -m labkit`.
