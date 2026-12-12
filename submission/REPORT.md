@@ -34,6 +34,8 @@ print(ttft[int(0.95 * len(ttft))])  # 203.0
 
 Retry một mình không cứu được outage: success vẫn 0 và amplification lên 2.0 do mỗi request thử lại model đang sập. Thêm breaker hạ amplification ở outage xuống 0.290 vì các request tiếp theo bị chặn sớm; nó giảm tải nhưng vẫn cần fallback để phục vụ request. Bản cuối có fallback đưa success outage lên 1.0, với amplification 1.290. Các phép đo retry/breaker vẫn dùng token bucket và shedding ở cấu hình cuối, nên `errors` và nhất là `ratelimit` cũng chịu ảnh hưởng của hai hook đó.
 
+Ở `errors`, success giảm từ 0.942 xuống 0.913, tương ứng chênh lệch hai request (65 so với 63 thành công). Log không có `breaker_open`; cả 4 và 6 request lỗi đều kết thúc bằng `provider_503` sau hai lần thử. Đây là dao động ngẫu nhiên giữa hai lượt, không phải tác dụng của breaker. Tác dụng của breaker thấy rõ hơn ở `outage`, khi amplification giảm từ 2.0 xuống 0.29.
+
 **B2.** Mình retry 429, 503 và 504 vì đó là lỗi giới hạn tạm thời, lỗi provider và timeout có thể phục hồi. Không retry 400/401/403: request sai hoặc không được phép sẽ tiếp tục sai ở lần gọi sau, còn retry chỉ tăng tải và làm chậm phản hồi.
 
 **B3.** Provider gửi `retry-after` ít nhất 1 giây. Mình chủ ý không chờ đủ thời gian đó: thêm 1 giây vào TTFT vốn khoảng 150–300 ms sẽ vượt ngân sách 800 ms. Code giới hạn mỗi lần chờ ở 150 ms, nên lần retry sớm vẫn có thể nhận 429. Trong `chaos-ratelimit.requests.jsonl`, có 69 thành công, 5 `provider_429`, 6 `breaker_open` (4 kết thúc với 429, 2 với 503) và 1 `shed`; các lỗi dồn lại làm breaker mở. Good rate chỉ tăng nhẹ từ 0.8395 lên 0.8519, còn p95 tăng từ 203 lên 297 ms. Chờ đủ `retry-after` có thể cứu thêm request thành công, nhưng TTFT các request đó sẽ vượt SLO nên cũng không được tính là good.
