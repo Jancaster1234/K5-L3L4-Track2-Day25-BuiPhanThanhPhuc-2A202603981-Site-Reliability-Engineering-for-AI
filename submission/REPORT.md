@@ -74,11 +74,28 @@ Retry một mình không cứu được outage: success vẫn 0 và amplificatio
 
 **E2. Runbook cho fast-burn page.**
 
-1. **Ý nghĩa:** burn vượt ngưỡng ở cả cửa sổ 60 phút và 5 phút; error budget đang cạn nhanh.
-2. **5 phút đầu:** xác nhận alert, xem good rate và TTFT p95; lọc log theo `reason` (`provider_503`, `provider_429`, `breaker_open`, `shed`, `tenant_rate_limit`); kiểm tra `fallback_share`, `mean_attempts` và phân bố theo tenant/model. So sánh với deploy gần đây và trạng thái provider.
-3. **Giảm thiểu:** nếu tăng `provider_503`/`breaker_open`, xác nhận fallback khỏe và đang nhận tải; nếu chủ yếu `tenant_rate_limit` ở một tenant, siết bucket tenant đó; nếu `shed` tăng trên nhiều tenant, giảm tải không khẩn cấp và yêu cầu scale capacity provider. Giữ retry ngắn để không khuếch đại lỗi.
-4. **Escalate:** on-call báo SRE lead và chủ dịch vụ trong 10 phút nếu page còn mở; báo đội provider khi có cụm 429/503 hoặc breaker mở ở nhiều model. Nêu rõ tenant bị ảnh hưởng, burn rate và biện pháp đã thử.
-5. **Xác nhận hồi phục:** cả hai cửa sổ xuống dưới ngưỡng, good rate đạt SLO và TTFT p95 dưới 800 ms liên tục ít nhất 15 phút; tiếp tục theo dõi trước khi đóng incident.
+1. **Ý nghĩa:** rule `fast-burn` trong `submission/alerts.json` cần burn vượt 14.4× ở cả cửa sổ 60 và 5 phút. Ngưỡng này tiêu `14.4 * 60 / 43.200 = 2%` budget mỗi giờ; nếu giữ nguyên thì toàn budget cạn sau `30 / 14.4 ≈ 2.1` ngày. Sự cố mô phỏng `fast_burn` có burn 25×, tiêu `25 * 60 / 43.200 ≈ 3.5%` budget mỗi giờ và cạn budget sau `30 / 25 = 1.2` ngày. Vì vậy đây là page, không chờ ticket.
+2. **5 phút đầu:** xác nhận alert, kiểm tra good rate và TTFT p95, rồi đếm lỗi theo reason:
+
+   ```powershell
+   py -3 -c "import json,collections;print(collections.Counter(r['reason'] for r in map(json.loads,open('<log>.requests.jsonl')) if r['status']!=200))"
+   ```
+
+   Xem thêm `fallback_share`, `mean_attempts`, `amplification` trong `chaos.json`, và `gen_ai.response.model` trong `.spans.jsonl` để biết model nào thực sự trả lời. So sánh theo tenant/model và kiểm tra deploy gần đây.
+3. **Giảm thiểu:**
+
+   | Dấu hiệu | Nguyên nhân | Hành động (núm `CONFIG`) | Bằng chứng đã đo |
+   |---|---|---|---|
+   | `provider_503` + `breaker_open`, model chính sập | Model chính đang lỗi hoặc quá tải. | Giữ `fallback_model="fallback-small"`; không tăng `max_attempts` khi model đã sập vì sẽ nhân tải lên model chết. Rủi ro: fallback cũng có thể quá tải. | `results/chaos.json`, `outage`: `fallback_share=1.0`, success 1.0. |
+   | 503 rải rác | Lỗi provider tạm thời, chưa chắc model đã chết. | Giữ retry có giới hạn và fallback; tăng `max_attempts` có thể cứu thêm request nhưng tăng amplification. | `results/chaos.json`, `errors`: `fallback_share=0.0725`, `mean_attempts=1.29`. |
+   | `provider_429` + `breaker_open` | Hết quota/token rate, không nhất thiết model hỏng. | Giữ `max_attempts` thấp, không tăng retry; xử lý quota với provider hoặc dùng fallback nếu quota/model khác áp dụng. Rủi ro: retry ngắn vẫn có thể gặp 429 và breaker có thể chặn nhầm model khỏe. | `results/chaos-ratelimit.requests.jsonl`: 5 `provider_429`, 6 `breaker_open`. |
+   | `tenant_rate_limit` tập trung ở một tenant | Tenant đó vượt rate bucket của gateway. | Điều chỉnh `tenant_rate_per_s` phù hợp; đây là núm dùng chung trong lab nên hạ quá thấp sẽ hạn chế cả `shop`. | `results/fairness.json`: noisy có 186 × 429, trong khi shop giữ good rate 0.9444. |
+   | `shed` tăng trên nhiều tenant | Tổng tải chạm giới hạn inflight/provider. | Scale provider trước khi tăng `max_inflight`; tăng inflight có thể giảm shed trước mắt nhưng làm hàng đợi và TTFT dài hơn. | `results/ramp.csv`: ở 28 req/s, good rate 0.548 nhưng goodput vẫn 16.17 req/s. |
+
+   **Không làm:** không tăng `max_attempts` khi model sập (`results/b1-retry/chaos.json`, outage amplification 2.0, success 0); không tắt breaker (`results/b1-breaker/chaos.json` cho thấy breaker hạ outage amplification từ 2.0 xuống 0.29); không nới `slo.json` để né cảnh báo.
+4. **Escalate:** ở burn 25×, 15 phút tiêu `25 * 15 / 43.200 ≈ 0.87%` budget, 30 phút tiêu khoảng 1.7%. Nếu chưa giảm thiểu sau 15 phút, on-call báo SRE lead vì đã mất gần 1% budget. Khi báo, gửi burn hiện tại, reason chiếm đa số, tenant/model bị ảnh hưởng và các biện pháp đã thử.
+5. **Xác nhận hồi phục:** sau giảm thiểu, cửa sổ 5 phút có thể xuống dưới ngưỡng sau vài phút và rule ngừng page khi điều kiện hai cửa sổ không còn cùng đúng. Nếu chỉ dùng cửa sổ 60 phút, lỗi cũ còn nằm trong cửa sổ nên alert có thể kêu gần một giờ dù sự cố đã hết; vì vậy cần xác nhận cả hai cửa sổ, good rate đạt SLO và TTFT p95 dưới 800 ms liên tục 15 phút.
+6. **Bàn giao:** ghi timeline và quyết định vào kênh incident, mở postmortem theo mẫu E3, rồi cập nhật runbook nếu gặp dấu hiệu chưa có trong bảng.
 
 **E3. Postmortem `fast_burn`.** Tóm tắt: replay có tỷ lệ lỗi 25% trong 60 phút và dùng 4.66% error budget (`results/alerts.json`). Tác động: khoảng một phần tư request lỗi trong sự cố. Timeline: sự cố bắt đầu phút 7.800 (10:00), page phát ở phút 7.834; sự cố kết thúc phút 7.860, còn 26 phút sau lúc page. Nguyên nhân gốc ở cấp hệ thống là provider lỗi diện rộng, vượt khả năng tự phục hồi của gateway; đây không phải lỗi của một cá nhân. Làm tốt: rule bắt được đợt lỗi lớn, replay không phát noise page. Chưa tốt: fast burn cần 34 phút mới page, còn `slow_burn` chỉ page sau 273/360 phút nên phần lớn sự cố đã trôi qua.
 
