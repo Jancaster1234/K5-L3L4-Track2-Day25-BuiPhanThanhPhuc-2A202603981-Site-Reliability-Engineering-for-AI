@@ -6,7 +6,7 @@ Số liệu lấy từ các tệp trong `results/`; các kết quả trước kh
 
 ## Phần A: SLI, SLO và baseline
 
-**A1.** TTFT là thời gian từ lúc gateway nhận yêu cầu đến token đầu tiên; TPOT là thời gian trung bình giữa các token tiếp theo. Ví dụ ở `baseline.requests.jsonl`, request `000006-03ed3511` có `ttft_ms=156.0`, `tpot_ms=9.06`, `total_ms=437.0`. Mình tách hai chỉ số vì TTFT phản ánh lúc người dùng bắt đầu thấy câu trả lời, còn TPOT phản ánh tốc độ stream sau đó. Gộp chúng thành một latency sẽ che mất trải nghiệm chờ token đầu tiên.
+**A1.** TTFT là thời gian từ lúc gateway nhận yêu cầu đến token đầu tiên; TPOT là thời gian trung bình giữa các token tiếp theo. Ví dụ ở `baseline.requests.jsonl`, request `000006-03ed3511` có `ttft_ms=156.0`, `tpot_ms=9.06`, `total_ms=437.0`. Mình tách hai chỉ số vì TTFT phản ánh lúc người dùng bắt đầu thấy câu trả lời, còn TPOT phản ánh tốc độ stream sau đó. Gộp chúng thành một latency sẽ che mất trải nghiệm chờ token đầu tiên. TTFT gồm thời gian chờ slot, prefill và retry nên nhạy với tải và policy gateway; đây là phần gateway có thể tác động. TPOT chủ yếu phụ thuộc tốc độ decode của model. Kiểm tra log: `total - ttft = 437 - 156 = 281 ms`; `281 / 9.06 ≈ 31` khoảng giữa token, đúng với `output_tokens - 1 = 32 - 1 = 31`. Vì vậy phần sau token đầu tiên còn phụ thuộc độ dài câu trả lời; nếu gộp lại, câu trả lời dài có thể trông chậm dù TTFT vẫn tốt.
 
 **A2.** Mình tính p95 bằng cách sắp xếp các `ttft_ms` thành công và lấy phần tử ở chỉ số `int(0.95 * n)`, giống cách lab tính percentile. Kết quả là **203 ms**, trùng `results/baseline.json` (p95 203 ms).
 
@@ -36,7 +36,7 @@ Retry một mình không cứu được outage: success vẫn 0 và amplificatio
 
 Ở `errors`, success giảm từ 0.942 xuống 0.913, tương ứng chênh lệch hai request (65 so với 63 thành công). Log không có `breaker_open`; cả 4 và 6 request lỗi đều kết thúc bằng `provider_503` sau hai lần thử. Đây là dao động ngẫu nhiên giữa hai lượt, không phải tác dụng của breaker. Tác dụng của breaker thấy rõ hơn ở `outage`, khi amplification giảm từ 2.0 xuống 0.29.
 
-**B2.** Mình retry 429, 503 và 504 vì đó là lỗi giới hạn tạm thời, lỗi provider và timeout có thể phục hồi. Không retry 400/401/403: request sai hoặc không được phép sẽ tiếp tục sai ở lần gọi sau, còn retry chỉ tăng tải và làm chậm phản hồi.
+**B2.** Mình retry 429, 503 và 504 vì đó là lỗi giới hạn tạm thời, lỗi provider và timeout có thể phục hồi. Không retry 400/401/403: request sai hoặc không được phép sẽ tiếp tục sai ở lần gọi sau, còn retry chỉ tăng tải và làm chậm phản hồi. Breaker hiện cũng đếm 429 là lỗi: log `chaos-ratelimit` có 6 request `breaker_open`, cùng 5 `provider_429` và 1 `shed`. Nhưng 429 là hết hạn mức, không nhất thiết model hỏng; mở breaker vì 429 có thể chặn nhầm model vẫn khỏe. Cải tiến đề xuất là chỉ tính 5xx và timeout vào breaker, còn 429 xử lý riêng bằng `retry-after` hoặc fallback; mình chưa đo phương án này.
 
 **B3.** Provider gửi `retry-after` ít nhất 1 giây. Mình chủ ý không chờ đủ thời gian đó: thêm 1 giây vào TTFT vốn khoảng 150–300 ms sẽ vượt ngân sách 800 ms. Code giới hạn mỗi lần chờ ở 150 ms, nên lần retry sớm vẫn có thể nhận 429. Trong `chaos-ratelimit.requests.jsonl`, có 69 thành công, 5 `provider_429`, 6 `breaker_open` (4 kết thúc với 429, 2 với 503) và 1 `shed`; các lỗi dồn lại làm breaker mở. Good rate chỉ tăng nhẹ từ 0.8395 lên 0.8519, còn p95 tăng từ 203 lên 297 ms. Chờ đủ `retry-after` có thể cứu thêm request thành công, nhưng TTFT các request đó sẽ vượt SLO nên cũng không được tính là good.
 
@@ -70,7 +70,7 @@ Retry một mình không cứu được outage: success vẫn 0 và amplificatio
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
-**E1.** Lab chỉ kích hoạt rule khi burn rate vượt ngưỡng ở cả cửa sổ dài và ngắn. Với budget 1% trong 30 ngày (`43.200` phút), ngưỡng fast 14.4× trong 60 phút tương ứng `14.4 * 60 / 43.200 = 2%` budget; moderate 6× trong 360 phút là 5%; slow 1.5× trong 4.320 phút là 15%. Mình chọn 1.5× cho ticket để phát hiện lỗi kéo dài khi tiêu budget nhanh hơn mức SLO, nhưng không mở ticket vì dao động quanh 1×; chronic 2× vẫn vượt ngưỡng. `results/alerts.json` cho thấy fast burn được page, slow burn được page, chronic được ticket, blip không page và không có noise page. Fast burn bắt đầu ở phút 7.800, tức 10:00 (`(7800 // 60) % 24 = 10`), lúc tải ngày khoảng 300 req/phút; slow burn bắt đầu ở phút 17.400, tức 02:00, lúc tải đêm khoảng 80 req/phút. Vì slow burn gặp ít request hơn nên dù error ratio 8%, nó tiêu 2.40% budget; fast burn tiêu 4.66%. Chronic tiêu 19.13%.
+**E1.** Lab chỉ kích hoạt rule khi burn rate vượt ngưỡng ở cả cửa sổ dài và ngắn. Với budget 1% trong 30 ngày (`43.200` phút), ngưỡng fast 14.4× trong 60 phút tương ứng `14.4 * 60 / 43.200 = 2%` budget; moderate 6× trong 360 phút là 5%. Theo mức 1× trong 3 ngày của SRE Workbook, `1 * 4.320 / 43.200 = 10%` budget. Mình chọn 1.5× cho ticket (15%) để phát hiện lỗi kéo dài nhanh hơn mức SLO nhưng không mở ticket vì dao động quanh 1×; chronic 2× vẫn vượt ngưỡng. `results/alerts.json` cho thấy fast burn được page, slow burn được page, chronic được ticket, blip không page và không có noise page. Fast burn bắt đầu ở phút 7.800, tức 10:00 (`(7800 // 60) % 24 = 10`), lúc tải ngày khoảng 300 req/phút; slow burn bắt đầu ở phút 17.400, tức 02:00, lúc tải đêm khoảng 80 req/phút. Vì slow burn gặp ít request hơn nên dù error ratio 8%, nó tiêu 2.40% budget; fast burn tiêu 4.66%. Chronic tiêu 19.13%.
 
 **E2. Runbook cho fast-burn page.**
 
@@ -82,7 +82,11 @@ Retry một mình không cứu được outage: success vẫn 0 và amplificatio
 
 **E3. Postmortem `fast_burn`.** Tóm tắt: replay có tỷ lệ lỗi 25% trong 60 phút và dùng 4.66% error budget (`results/alerts.json`). Tác động: khoảng một phần tư request lỗi trong sự cố. Timeline: sự cố bắt đầu phút 7.800 (10:00), page phát ở phút 7.834; sự cố kết thúc phút 7.860, còn 26 phút sau lúc page. Nguyên nhân gốc ở cấp hệ thống là provider lỗi diện rộng, vượt khả năng tự phục hồi của gateway; đây không phải lỗi của một cá nhân. Làm tốt: rule bắt được đợt lỗi lớn, replay không phát noise page. Chưa tốt: fast burn cần 34 phút mới page, còn `slow_burn` chỉ page sau 273/360 phút nên phần lớn sự cố đã trôi qua.
 
+Độ trễ chủ yếu đến từ việc cửa sổ dài cần tích đủ lỗi để mức burn trung bình vượt ngưỡng. Ước lượng là `cửa sổ dài × ngưỡng / burn thực tế`: fast burn `60 × 14.4 / 25 ≈ 34.6 phút`, khớp `page_delay_min=34`; slow burn `360 × 6 / 8 = 270 phút`, gần `page_delay_min=273` trong `results/alerts.json`. Burn thực tế lần lượt là `0.25 / 0.01 = 25×` và `0.08 / 0.01 = 8×`. Rút ngắn cửa sổ dài hoặc hạ ngưỡng có thể page sớm hơn, nhưng dễ page nhầm blip 30% kéo dài 3 phút và các spike 5%; `noise_pages=0` là đánh đổi của bộ cửa sổ/ngưỡng hiện tại.
+
 Action items: (1) SRE on-call bổ sung dashboard burn và cảnh báo provider theo model/tenant trong 7 ngày; (2) gateway owner rà retry, breaker và fallback, diễn tập outage trong sprint kế tiếp; (3) SRE lead chạy lại replay các rule sau mỗi thay đổi alert, trước lần phát hành kế tiếp.
+
+(4) Gateway owner xử lý trong sprint kế tiếp: `should_shed` từ chối tất cả request khi p95 gần đây ≥ 800 ms, trong khi gateway chỉ cập nhật p95 từ request thành công. Nếu mọi request đều bị shed, p95 không được cập nhật và dịch vụ có thể mắc ở trạng thái shed 100%. Hướng sửa là shed theo tỷ lệ, cho probe định kỳ đi qua hoặc làm mẫu latency hết hạn theo thời gian. Lab không kích hoạt tình huống này vì `max_inflight` giữ p95 đo được thấp.
 
 ## Ghi chú dùng AI
 
